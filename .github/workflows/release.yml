@@ -1,0 +1,132 @@
+# Publishes hyper-sdk-react-webview to npm on every push to main, the same way
+# juspay/hyper-sdk-react does.
+#
+# The commit messages in the push choose the version bump:
+#   [major] or [breaking]  major
+#   [minor]                minor
+#   anything else          patch
+# Put [skip ci] in the commit message to merge without releasing.
+#
+# Needs, once per repository:
+#   - the hyper-sdk-app GitHub App installed here, with the HYPER_SDK_APP_ID
+#     variable and the HYPER_SDK_APP_PRIVATE_KEY secret
+#   - an npm trusted publisher for this package: repository
+#     juspay/hyper-sdk-react-webview, workflow release.yml, environment production
+name: Release
+
+on:
+  push:
+    branches:
+      - main
+
+permissions: {}
+
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  release:
+    if: |
+      !contains(github.event.head_commit.message, '[skip ci]') &&
+      !contains(github.event.head_commit.message, 'chore(release)')
+    runs-on: ubuntu-latest
+    environment: production
+    permissions:
+      # The GitHub App token makes every write: the release commit, the tag and
+      # the GitHub release.
+      contents: read
+      # npm trusted publishing (OIDC), so no npm token is stored anywhere.
+      id-token: write
+
+    steps:
+      - name: Generate GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@d72941d797fd3113feb6b93fd0dec494b13a2547 # v1.12.0
+        with:
+          app-id: ${{ vars.HYPER_SDK_APP_ID }}
+          private-key: ${{ secrets.HYPER_SDK_APP_PRIVATE_KEY }}
+          permission-contents: write
+
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          token: ${{ steps.app-token.outputs.token }}
+          fetch-depth: 0
+          # The push step uses the persisted app token.
+          persist-credentials: true
+
+      - name: Set up Node.js
+        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          # Trusted publishing needs npm 11.5.1 or later, which ships with Node 24.
+          node-version: "24.11.0"
+          registry-url: "https://registry.npmjs.org"
+
+      - name: Install dependencies
+        run: yarn install --immutable
+
+      # Fails before anything is versioned or pushed if the library doesn't build.
+      - name: Build package
+        run: yarn prepare
+
+      - name: Determine release type
+        id: release-type
+        shell: bash
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          AFTER_SHA: ${{ github.sha }}
+        run: |
+          shopt -s nocasematch
+          COMMITS="$(git log --format=%B "$BEFORE_SHA..$AFTER_SHA")"
+          if [[ "$COMMITS" == *"[breaking]"* || "$COMMITS" == *"[major]"* ]]; then
+            echo "release_type=major" >> "$GITHUB_OUTPUT"
+          elif [[ "$COMMITS" == *"[minor]"* ]]; then
+            echo "release_type=minor" >> "$GITHUB_OUTPUT"
+          else
+            echo "release_type=patch" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Generate release notes
+        id: changelog
+        uses: TriPSs/conventional-changelog-action@dd734f74fce61a6e02f821ee1b5930bc79a23534 # v5.1.0
+        with:
+          github-token: ${{ steps.app-token.outputs.token }}
+          release-count: 0
+          skip-version-file: "true"
+          skip-commit: "true"
+          git-push: "false"
+          skip-tag: "true"
+          skip-bump: "true"
+          output-file: "false"
+
+      - name: Discard changes from the release notes step
+        run: git reset --hard
+
+      - name: Configure git
+        run: |
+          git config --local user.name 'hyper-sdk-app[bot]'
+          git config --local user.email '163947841+hyper-sdk-app[bot]@users.noreply.github.com'
+
+      - name: Bump version, update CHANGELOG.md, commit and tag
+        id: version
+        env:
+          RELEASE_TYPE: ${{ steps.release-type.outputs.release_type }}
+        run: |
+          npx --yes standard-version@9.5.0 --release-as "$RELEASE_TYPE"
+          echo "tag_name=$(git describe --abbrev=0 --tags)" >> "$GITHUB_OUTPUT"
+
+      # Runs before the push, so a failed publish leaves nothing behind on GitHub
+      # and the run can be retried.
+      - name: Publish to npm
+        run: npm publish --access public
+
+      - name: Push the release commit and tag
+        run: git push --follow-tags origin main
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          TAG_NAME: ${{ steps.version.outputs.tag_name }}
+          RELEASE_NOTES: ${{ steps.changelog.outputs.clean_changelog }}
+        run: gh release create "$TAG_NAME" --title "$TAG_NAME" --notes "$RELEASE_NOTES"
