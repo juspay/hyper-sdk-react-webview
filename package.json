@@ -1,6 +1,6 @@
 {
   "name": "hyper-sdk-react-webview",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "React Native WebView with HyperSDK integration for UPI payments. Supports both Old and New Architecture.",
   "main": "lib/commonjs/index",
   "module": "lib/module/index",
